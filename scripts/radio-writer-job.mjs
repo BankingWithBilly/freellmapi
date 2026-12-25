@@ -252,53 +252,73 @@ const claimResult = await fetchJson(writerApi("claim"), {
 if (!claimResult.response.ok) throw new Error(`BWB claim request failed: HTTP ${claimResult.response.status}`);
 const leases = Array.isArray(claimResult.body?.leases) ? claimResult.body.leases : [];
 let accepted = 0;
-let rejected = 0;
-let released = 0;
+    let rejected = 0;
+    let released = 0;
+    let fallbackAttempts = 0;
+    const primaryAssignments = Object.fromEntries(gateways.map(gateway => [gateway.name, 0]));
 
-await Promise.all(leases.map(async lease => {
-  const attempts = [];
-  let chosen = null;
-  for (const gateway of gateways) {
-    const cooldownUntil = cooldownFor(status, gateway.name);
-    if (cooldownUntil) {
-      attempts.push(attempt(gateway.name, "cooldown_skipped", Date.now(), {
-        model: gateway.model,
-        cooldownUntil,
-        rejectionCode: "stored_gateway_cooldown",
-      }));
-      continue;
-    }
-    const result = await callGateway(lease, gateway);
-    attempts.push(result.attempt);
-    if (result.result) {
-      chosen = { draft: result.result, attempt: result.attempt };
-      break;
-    }
-  }
+    await Promise.all(leases.map(async (lease, leaseIndex) => {
+      const attempts = [];
+      const available = [];
+      for (const gateway of gateways) {
+        const cooldownUntil = cooldownFor(status, gateway.name);
+        if (cooldownUntil) {
+          attempts.push(attempt(gateway.name, "cooldown_skipped", Date.now(), {
+            model: gateway.model,
+            cooldownUntil,
+            rejectionCode: "stored_gateway_cooldown",
+          }));
+        } else {
+          available.push(gateway);
+        }
+      }
 
-  if (!chosen) {
-    if (await releaseLease(lease, attempts, "all_configured_gateways_failed_or_cooling_down")) released += 1;
-    return;
-  }
+      const primary = available.length > 1
+        ? available[leaseIndex % available.length]
+        : available[0];
+      if (!primary) {
+        if (await releaseLease(lease, attempts, "all_configured_gateways_cooling_down")) released += 1;
+        return;
+      }
 
-  const completion = await completeLease(lease, chosen, attempts);
-  if (completion.accepted) {
-    accepted += 1;
-    return;
-  }
-  if (completion.rejected) {
-    rejected += 1;
-    return;
-  }
-  if (!completion.terminal && await releaseLease(lease, attempts, "completion_result_unknown")) {
-    released += 1;
-  }
-}));
+      primaryAssignments[primary.name] += 1;
+      const routeOrder = [primary, ...available.filter(gateway => gateway.name !== primary.name)];
+      let chosen = null;
+      for (const [routeIndex, gateway] of routeOrder.entries()) {
+        if (routeIndex > 0) fallbackAttempts += 1;
+        const result = await callGateway(lease, gateway);
+        attempts.push(result.attempt);
+        if (result.result) {
+          chosen = { draft: result.result, attempt: result.attempt };
+          break;
+        }
+      }
 
+      if (!chosen) {
+        if (await releaseLease(lease, attempts, "all_configured_gateways_failed")) released += 1;
+        return;
+      }
+
+      const completion = await completeLease(lease, chosen, attempts);
+      if (completion.accepted) {
+        accepted += 1;
+        return;
+      }
+      if (completion.rejected) {
+        rejected += 1;
+        return;
+      }
+      if (!completion.terminal && await releaseLease(lease, attempts, "completion_result_unknown")) {
+        released += 1;
+      }
+    }));
+    
 console.log(JSON.stringify({
   claimed: leases.length,
   insertedQueuedNotLive: accepted,
   rejectedByBwbValidation: rejected,
   releasedBackToBwb: released,
+  primaryAssignments,
+  fallbackAttempts,
   maxConcurrentAssignments: MAX_ASSIGNMENTS,
 }));
