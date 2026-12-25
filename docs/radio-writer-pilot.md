@@ -13,6 +13,8 @@ queue writing, not an always-on service or a guarantee against every gap.
 Each run claims no more than 16 assignments and only one workflow run may be
 active at a time.
 
+When both gateways are out of cooldown, assignments alternate between them, so a 16-story batch gives each gateway eight primary assignments. If a primary route fails, that assignment falls back to the other available gateway. If one gateway is cooling down, the available gateway receives the batch.
+
 ## Replit API setup
 
 After the API code and schema are published and the database schema is applied:
