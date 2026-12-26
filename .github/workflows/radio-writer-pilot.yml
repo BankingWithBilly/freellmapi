@@ -2,8 +2,17 @@ name: BWB Radio free-router writers
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Smoke-test the two free routes, or write one queue batch"
+        type: choice
+        options:
+          - smoke
+          - batch
+        default: smoke
+        required: true
 
 permissions:
   contents: read
@@ -16,26 +25,64 @@ jobs:
   write-radio-queue:
     if: >-
       github.repository == 'BankingWithBilly/freellmapi' &&
-      github.ref == 'refs/heads/main' &&
-      vars.RADIO_WRITER_PILOT_ENABLED == 'true'
+      (
+        (github.event_name == 'schedule' &&
+         github.ref == 'refs/heads/main' &&
+         vars.RADIO_WRITER_PILOT_ENABLED == 'true') ||
+        (github.event_name == 'workflow_dispatch' &&
+         (
+           inputs.mode == 'smoke' ||
+           (inputs.mode == 'batch' && vars.RADIO_WRITER_PILOT_ENABLED == 'true')
+         )
+        )
+      )
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 360
     env:
-      BWB_RADIO_WRITER_API_BASE_URL: ${{ vars.BWB_RADIO_WRITER_API_BASE_URL }}
-      RADIO_FREELLMAPI_MODEL: ${{ vars.RADIO_FREELLMAPI_MODEL }}
-      RADIO_OMNIROUTE_MODEL: ${{ vars.RADIO_OMNIROUTE_MODEL }}
+      BWB_RADIO_WRITER_API_BASE_URL: ${{ vars.BWB_RADIO_WRITER_API_BASE_URL || 'https://banking-with-billy-ai.replit.app' }}
+      RADIO_WRITER_MODE: ${{ github.event_name == 'schedule' && 'continuous' || inputs.mode || 'smoke' }}
+      RADIO_WRITER_RUNTIME_MINUTES: "300"
       FREELLMAPI_DIR: ${{ runner.temp }}/radio-writer-gateways/freellmapi
       OMNIROUTE_DIR: ${{ runner.temp }}/radio-writer-gateways/omniroute
     steps:
+      - name: Check writer API readiness before starting gateways
+        id: preflight
+        shell: bash
+        env:
+          BWB_RADIO_WRITER_TOKEN: ${{ (github.event_name == 'schedule' || inputs.mode == 'batch') && secrets.BWB_RADIO_WRITER_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          if [ "$RADIO_WRITER_MODE" = "smoke" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$BWB_RADIO_WRITER_TOKEN" ]; then
+            echo "The dedicated BWB_RADIO_WRITER_TOKEN secret is missing; no queue claim was made."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          status_code="$(curl --silent --max-time 20 \
+            -H "Authorization: Bearer $BWB_RADIO_WRITER_TOKEN" \
+            -o /dev/null -w '%{http_code}' \
+            "$BWB_RADIO_WRITER_API_BASE_URL/api/broadcast/radio-writer-jobs/status" || true)"
+          if [ "$status_code" != "200" ]; then
+            echo "Radio writer API preflight returned HTTP ${status_code:-000}; no queue claim was made."
+            exit 1
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
       - name: Check out the writer job
+        if: steps.preflight.outputs.ready == 'true'
         uses: actions/checkout@v4
 
       - name: Set up Node.js
+        if: steps.preflight.outputs.ready == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "24"
 
       - name: Fetch pinned gateway versions
+        if: steps.preflight.outputs.ready == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -53,15 +100,13 @@ jobs:
           git -C "$OMNIROUTE_DIR" checkout --detach \
             e46bd2c57b82f51453ffe31d9a48d13c32a608d1
 
-      - name: Configure only the selected model routes
+      - name: Configure only the keyless free routes
+        if: steps.preflight.outputs.ready == 'true'
         shell: bash
-        env:
-          FREEAPI_CONFIG_JSON: ${{ secrets.FREEAPI_CONFIG_JSON }}
-          OMNIROUTE_PROVIDER_KEYS_JSON: ${{ secrets.OMNIROUTE_PROVIDER_KEYS_JSON }}
-          OMNIROUTE_SELF_HOSTED_API_KEY: ${{ secrets.OMNIROUTE_SELF_HOSTED_API_KEY }}
         run: node scripts/configure-radio-gateways.mjs
 
       - name: Build and start FreeLLMAPI
+        if: steps.preflight.outputs.ready == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -83,23 +128,28 @@ jobs:
             exec -T -w /app/server freellmapi node -e \
             'const D=require("better-sqlite3");const d=new D("/app/server/data/freellmapi.db",{readonly:true});const r=d.prepare("SELECT value FROM settings WHERE key = ?").get("unified_api_key");if(!r?.value)process.exit(2);process.stdout.write(r.value);d.close();')"
           if [ -z "$api_key" ]; then
-            echo "FreeLLMAPI did not create its local unified API key."
+            echo "FreeLLMAPI did not create its temporary local unified API key."
             exit 1
           fi
           echo "::add-mask::$api_key"
-          printf 'FREEAPI_UNIFIED_API_KEY=%s\n' "$api_key" >> "$GITHUB_ENV"
+          umask 077
+          printf '%s' "$api_key" > "$RUNNER_TEMP/radio-writer-gateways/freellmapi-key"
 
       - name: Build and start OmniRoute
+        if: steps.preflight.outputs.ready == 'true'
         shell: bash
-        env:
-          OMNIROUTE_SELF_HOSTED_API_KEY: ${{ secrets.OMNIROUTE_SELF_HOSTED_API_KEY }}
         run: |
           set -euo pipefail
+          omni_key="$(sed -n 's/^OMNIROUTE_SELF_HOSTED_API_KEY=//p' "$OMNIROUTE_DIR/.env")"
+          if [ -z "$omni_key" ]; then
+            echo "The temporary OmniRoute API key is missing."
+            exit 1
+          fi
           cd "$OMNIROUTE_DIR"
           docker compose --profile base up -d --build omniroute-base
           for attempt in $(seq 1 60); do
             if curl --silent --show-error --fail --max-time 5 \
-              -H "Authorization: Bearer $OMNIROUTE_SELF_HOSTED_API_KEY" \
+              -H "Authorization: Bearer $omni_key" \
               http://127.0.0.1:20129/v1/models -o /dev/null; then
               exit 0
             fi
@@ -110,12 +160,18 @@ jobs:
             sleep 5
           done
 
-      - name: Write up to 16 queued stories
+      - name: Run free-route smoke test or queue writer
+        if: steps.preflight.outputs.ready == 'true'
         shell: bash
         env:
-          BWB_RADIO_WRITER_TOKEN: ${{ secrets.BWB_RADIO_WRITER_TOKEN }}
-          OMNIROUTE_SELF_HOSTED_API_KEY: ${{ secrets.OMNIROUTE_SELF_HOSTED_API_KEY }}
-        run: node scripts/radio-writer-job.mjs
+          BWB_RADIO_WRITER_TOKEN: ${{ (github.event_name == 'schedule' || inputs.mode == 'batch') && secrets.BWB_RADIO_WRITER_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          export FREEAPI_UNIFIED_API_KEY="$(cat "$RUNNER_TEMP/radio-writer-gateways/freellmapi-key")"
+          export OMNIROUTE_SELF_HOSTED_API_KEY="$(
+            sed -n 's/^OMNIROUTE_SELF_HOSTED_API_KEY=//p' "$OMNIROUTE_DIR/.env"
+          )"
+          node scripts/radio-writer-job.mjs
 
       - name: Stop temporary gateways and remove their data
         if: always()
